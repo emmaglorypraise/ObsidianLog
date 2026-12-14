@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-14
+
 ### Added
 
 - `verify --format json` prints one JSON object with a result per service,
@@ -307,7 +309,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   1.9, `keyring` 4.1.4.
 - Recorded ADR-0007 (indexer topology: hosted-default, bring-your-own-indexer).
 
-[Unreleased]: https://github.com/emmaglorypraise/ObsidianLog/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/emmaglorypraise/ObsidianLog/compare/v0.2.2...HEAD
+[0.2.2]: https://github.com/emmaglorypraise/ObsidianLog/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/emmaglorypraise/ObsidianLog/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/emmaglorypraise/ObsidianLog/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/emmaglorypraise/ObsidianLog/compare/v0.1.0...v0.1.1
