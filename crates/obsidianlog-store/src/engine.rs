@@ -36,9 +36,12 @@ use obsidianlog_core::manifest::{Manifest, ManifestServiceChain};
 use obsidianlog_core::record::{LogBatch, LogRecord};
 use obsidianlog_core::types::GENESIS;
 
+use obsidianlog_core::checkpoint::{Checkpoint, CheckpointHead};
+
 use crate::chain::{
     ArchiveMismatch, ChainBreak, ChainBreakKind, NonceKey, VerifiedChain, VerifyFailure,
-    compute_chunk_hash, find_nonce_reuse, reconcile_listing, verify_chain,
+    check_against_checkpoint, compute_chunk_hash, find_nonce_reuse, reconcile_listing,
+    verify_chain,
 };
 use crate::chunking::{DEFAULT_WINDOW_SECS, chunk_batch, window_bounds};
 use crate::compress::{DEFAULT_LEVEL, compress, decompress};
@@ -349,8 +352,32 @@ impl<B: StorageBackend> ArchiveEngine<B> {
         &self,
         service: &str,
     ) -> std::result::Result<VerifiedChain, VerifyFailure> {
+        self.verify_service_with(service, None).await
+    }
+
+    /// [`Self::verify_service_detailed`], then also check the service against
+    /// the head `checkpoint` recorded for it, if any (ADR-0018). Fails with
+    /// [`ArchiveMismatch::BehindCheckpoint`] if the chain got shorter, or
+    /// [`ArchiveMismatch::DivergesFromCheckpoint`] if it was rewritten.
+    ///
+    /// The caller is responsible for checking that `checkpoint.bucket` is
+    /// this archive's bucket.
+    pub async fn verify_service_against(
+        &self,
+        service: &str,
+        checkpoint: &Checkpoint,
+    ) -> std::result::Result<VerifiedChain, VerifyFailure> {
+        self.verify_service_with(service, Some(checkpoint)).await
+    }
+
+    async fn verify_service_with(
+        &self,
+        service: &str,
+        checkpoint: Option<&Checkpoint>,
+    ) -> std::result::Result<VerifiedChain, VerifyFailure> {
         let manifest = self.read_manifest_or_default().await?;
-        let (verified, keys) = self.verify_service_in(&manifest, service).await?;
+        let recorded = checkpoint.and_then(|c| c.services.get(service));
+        let (verified, keys) = self.verify_service_in(&manifest, service, recorded).await?;
         if let Some(((_, sequence), (other_service, other_sequence))) = find_nonce_reuse(&keys) {
             return Err(ArchiveMismatch::NonceReuse {
                 sequence,
@@ -366,15 +393,20 @@ impl<B: StorageBackend> ArchiveEngine<B> {
     /// already-read `manifest`, returning the verified chain and each
     /// verified chunk's `(service, sequence, (key, nonce))` for the nonce
     /// check, which [`Self::verify_all`] runs across the whole archive.
+    /// `recorded` is the service's head in a saved checkpoint, if any.
     #[allow(clippy::type_complexity)]
     async fn verify_service_in(
         &self,
         manifest: &Manifest,
         service: &str,
+        recorded: Option<&CheckpointHead>,
     ) -> std::result::Result<(VerifiedChain, Vec<(String, u64, NonceKey)>), VerifyFailure> {
         let stored = self.backend.list_chunks(service, None).await?;
         let Some(chain) = manifest.services.get(service) else {
             if stored.is_empty() {
+                if let Some(recorded) = recorded {
+                    check_against_checkpoint(&[], recorded)?;
+                }
                 let empty = VerifiedChain {
                     chunks: 0,
                     head_hash: None,
@@ -426,6 +458,10 @@ impl<B: StorageBackend> ArchiveEngine<B> {
 
         reconcile_listing(&chain.chunks, &stored)?;
 
+        if let Some(recorded) = recorded {
+            check_against_checkpoint(&chunks, recorded)?;
+        }
+
         let keys = chunks
             .iter()
             .map(|c| {
@@ -469,14 +505,42 @@ impl<B: StorageBackend> ArchiveEngine<B> {
     pub async fn verify_all_detailed(
         &self,
     ) -> Result<Vec<(String, std::result::Result<VerifiedChain, VerifyFailure>)>> {
+        self.verify_all_with(None).await
+    }
+
+    /// [`Self::verify_all_detailed`], then also check every service against
+    /// the head `checkpoint` recorded for it (ADR-0018). A service in the
+    /// checkpoint that has since disappeared entirely is reported as
+    /// [`ArchiveMismatch::BehindCheckpoint`]; services the checkpoint doesn't
+    /// mention are verified as usual.
+    ///
+    /// The caller is responsible for checking that `checkpoint.bucket` is
+    /// this archive's bucket.
+    #[allow(clippy::type_complexity)]
+    pub async fn verify_all_against(
+        &self,
+        checkpoint: &Checkpoint,
+    ) -> Result<Vec<(String, std::result::Result<VerifiedChain, VerifyFailure>)>> {
+        self.verify_all_with(Some(checkpoint)).await
+    }
+
+    #[allow(clippy::type_complexity)]
+    async fn verify_all_with(
+        &self,
+        checkpoint: Option<&Checkpoint>,
+    ) -> Result<Vec<(String, std::result::Result<VerifiedChain, VerifyFailure>)>> {
         let manifest = self.read_manifest_or_default().await?;
         let mut services: BTreeSet<String> = manifest.services.keys().cloned().collect();
         services.extend(self.backend.list_services().await?);
+        if let Some(checkpoint) = checkpoint {
+            services.extend(checkpoint.services.keys().cloned());
+        }
 
         let mut results = Vec::with_capacity(services.len());
         let mut seen = Vec::new();
         for service in services {
-            let result = match self.verify_service_in(&manifest, &service).await {
+            let recorded = checkpoint.and_then(|c| c.services.get(&service));
+            let result = match self.verify_service_in(&manifest, &service, recorded).await {
                 Ok((verified, keys)) => {
                     seen.extend(keys);
                     Ok(verified)
@@ -1198,6 +1262,162 @@ mod tests {
         let results = engine.verify_all().await.unwrap();
         assert!(results.iter().find(|(s, _)| s == "api").unwrap().1.is_err());
         assert!(results.iter().find(|(s, _)| s == "web").unwrap().1.is_ok());
+    }
+
+    /// Take a checkpoint of the fixture archive, as `verify --save-checkpoint`
+    /// would.
+    async fn checkpoint_of(dir: &tempfile::TempDir) -> Checkpoint {
+        let engine = engine_on(dir);
+        let results = engine.verify_all_detailed().await.unwrap();
+        let created_at = DateTime::<Utc>::from_timestamp(0, 0).unwrap();
+        crate::chain::checkpoint_from_results("obsidianlog", created_at, &results)
+            .expect("the fixture archive verifies")
+    }
+
+    fn engine_on(dir: &tempfile::TempDir) -> ArchiveEngine<LocalBackend> {
+        let backend = LocalBackend::new(dir.path(), "obsidianlog");
+        ArchiveEngine::new(backend, EncryptionKey::new([0x24; 32]), "obsidianlog")
+    }
+
+    /// Delete api's newest chunk (and its index) from storage and edit the
+    /// manifest to match: the attack ADR-0017 could not catch.
+    async fn drop_newest_api_chunk_and_cover_it_up(dir: &tempfile::TempDir) {
+        std::fs::remove_file(chunk_file_path(dir, "api", "1970-01-01-02", 2)).unwrap();
+        std::fs::remove_file(index_file_path(dir, "api", "1970-01-01-02", 2)).unwrap();
+
+        let backend = LocalBackend::new(dir.path(), "obsidianlog");
+        let mut manifest = backend.read_manifest().await.unwrap();
+        let chain = manifest.services.get_mut("api").unwrap();
+        chain.chunks.pop();
+        let new_last = chain.chunks.last().unwrap().clone();
+        let new_head = backend
+            .get_chunk("api", &new_last.window, new_last.sequence)
+            .await
+            .unwrap();
+        chain.head_hash = compute_chunk_hash(&new_head);
+        chain.next_sequence = 2;
+        backend.write_manifest(&manifest).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn checkpoint_catches_newest_chunks_deleted_with_a_matching_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        seed_query_fixture(&dir).await;
+        let checkpoint = checkpoint_of(&dir).await;
+        assert_eq!(checkpoint.services["api"].chunks, 3);
+
+        drop_newest_api_chunk_and_cover_it_up(&dir).await;
+        let engine = engine_on(&dir);
+
+        // Without a checkpoint, the covered-up deletion passes: that's the gap.
+        let plain = engine.verify_all().await.unwrap();
+        assert!(plain.iter().all(|(_, r)| r.is_ok()), "{plain:?}");
+
+        // Against the checkpoint, api fails and web is untouched.
+        let results = engine.verify_all_against(&checkpoint).await.unwrap();
+        let api = &results.iter().find(|(s, _)| s == "api").unwrap().1;
+        assert!(
+            matches!(
+                api,
+                Err(VerifyFailure::Mismatch(ArchiveMismatch::BehindCheckpoint {
+                    recorded: 3,
+                    current: 2
+                }))
+            ),
+            "{api:?}"
+        );
+        assert!(results.iter().find(|(s, _)| s == "web").unwrap().1.is_ok());
+
+        let single = engine.verify_service_against("api", &checkpoint).await;
+        assert!(single.is_err(), "{single:?}");
+    }
+
+    #[tokio::test]
+    async fn checkpoint_catches_a_covered_up_deletion_after_ingest_refills_the_chain() {
+        let dir = tempfile::tempdir().unwrap();
+        seed_query_fixture(&dir).await;
+        let checkpoint = checkpoint_of(&dir).await;
+
+        drop_newest_api_chunk_and_cover_it_up(&dir).await;
+        let engine = engine_on(&dir);
+        // Ingest keeps running and writes a new sequence 2, so api is back to
+        // three chunks. The count alone can't tell; the head hash can.
+        engine
+            .ingest_batch(LogBatch(vec![record("api", 7, 5 * 3600)]))
+            .await
+            .unwrap();
+
+        let results = engine.verify_all_against(&checkpoint).await.unwrap();
+        let api = &results.iter().find(|(s, _)| s == "api").unwrap().1;
+        assert!(
+            matches!(
+                api,
+                Err(VerifyFailure::Mismatch(
+                    ArchiveMismatch::DivergesFromCheckpoint { sequence: 2 }
+                ))
+            ),
+            "{api:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn checkpoint_catches_a_service_deleted_entirely() {
+        let dir = tempfile::tempdir().unwrap();
+        seed_query_fixture(&dir).await;
+        let checkpoint = checkpoint_of(&dir).await;
+
+        // Remove every trace of web: its chunks, its indexes, its manifest entry.
+        let root = dir.path().join("obsidianlog");
+        std::fs::remove_dir_all(root.join("chunks").join("web")).unwrap();
+        std::fs::remove_dir_all(root.join("index").join("web")).unwrap();
+        let backend = LocalBackend::new(dir.path(), "obsidianlog");
+        let mut manifest = backend.read_manifest().await.unwrap();
+        manifest.services.remove("web");
+        backend.write_manifest(&manifest).await.unwrap();
+
+        let engine = engine_on(&dir);
+        let plain = engine.verify_all().await.unwrap();
+        assert!(
+            plain.iter().all(|(s, _)| s != "web"),
+            "without a checkpoint nothing remembers web: {plain:?}"
+        );
+
+        let results = engine.verify_all_against(&checkpoint).await.unwrap();
+        let web = &results.iter().find(|(s, _)| s == "web").unwrap().1;
+        assert!(
+            matches!(
+                web,
+                Err(VerifyFailure::Mismatch(ArchiveMismatch::BehindCheckpoint {
+                    recorded: 3,
+                    current: 0
+                }))
+            ),
+            "{web:?}"
+        );
+        assert!(results.iter().find(|(s, _)| s == "api").unwrap().1.is_ok());
+    }
+
+    #[tokio::test]
+    async fn checkpoint_accepts_chains_that_grew_and_services_that_are_new() {
+        let dir = tempfile::tempdir().unwrap();
+        seed_query_fixture(&dir).await;
+        let checkpoint = checkpoint_of(&dir).await;
+
+        let engine = engine_on(&dir);
+        engine
+            .ingest_batch(LogBatch(vec![record("api", 99, 3 * 3600)]))
+            .await
+            .unwrap();
+        engine
+            .ingest_batch(LogBatch(vec![record("billing", 100, 0)]))
+            .await
+            .unwrap();
+
+        let results = engine.verify_all_against(&checkpoint).await.unwrap();
+        assert_eq!(results.len(), 3, "{results:?}");
+        assert!(results.iter().all(|(_, r)| r.is_ok()), "{results:?}");
+        let api = results.iter().find(|(s, _)| s == "api").unwrap();
+        assert_eq!(api.1.as_ref().unwrap().chunks, 4);
     }
 
     #[tokio::test]

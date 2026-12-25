@@ -14,12 +14,15 @@
 //!   metadata queried before fetching chunks.
 //! - [`manifest`] — [`manifest::Manifest`] / [`manifest::ManifestServiceChain`],
 //!   the per-service chain heads and chunk registry.
+//! - [`checkpoint`] — [`checkpoint::Checkpoint`], chain heads saved outside the
+//!   archive for `verify` to check a later run against (ADR-0018).
 //! - [`backend`] — the async [`backend::StorageBackend`] trait. It lives here,
 //!   **apart from any implementation**, so the pure pipeline crate never
 //!   transitively depends on the pre-1.0 Sia SDK (see ADR-0004, ADR-0005).
 //! - [`types`] — primitive aliases ([`types::Key`], [`types::ChunkHash`], …).
 
 pub mod backend;
+pub mod checkpoint;
 pub mod chunk;
 pub mod error;
 pub mod index;
@@ -28,6 +31,7 @@ pub mod record;
 pub mod types;
 
 pub use backend::{StorageBackend, TimeRange};
+pub use checkpoint::{Checkpoint, CheckpointHead};
 pub use chunk::{Chunk, ChunkHeader, ChunkRef};
 pub use error::{Error, Result};
 pub use index::{IndexEntry, ServiceWindowIndex};

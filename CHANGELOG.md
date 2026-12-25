@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `obsidianlog-core`: new `Checkpoint` and `CheckpointHead` types, saved
+  chain heads that `verify` can check a later run against (ADR-0018).
+  `obsidianlog-store`: `ArchiveEngine::verify_all_against` and
+  `verify_service_against`, `chain::check_against_checkpoint` and
+  `chain::checkpoint_from_results`, plus two new `ArchiveMismatch` variants,
+  `BehindCheckpoint` and `DivergesFromCheckpoint`. Existing methods are
+  unchanged. The CLI flags follow separately.
+
 ## [0.2.2] - 2026-12-14
 
 ### Added

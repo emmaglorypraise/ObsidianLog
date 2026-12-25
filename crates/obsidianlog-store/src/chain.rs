@@ -10,6 +10,8 @@
 
 use std::collections::BTreeMap;
 
+use chrono::{DateTime, Utc};
+use obsidianlog_core::checkpoint::{Checkpoint, CheckpointHead};
 use obsidianlog_core::chunk::Chunk;
 use obsidianlog_core::types::GENESIS;
 use sha2::{Digest, Sha256};
@@ -180,6 +182,21 @@ pub enum ArchiveMismatch {
         /// Sequence number of the other chunk.
         other_sequence: u64,
     },
+    /// The chain is shorter than a saved checkpoint recorded: its newest
+    /// chunks were removed, and the manifest edited to match (ADR-0018).
+    BehindCheckpoint {
+        /// Chunks the checkpoint recorded.
+        recorded: u64,
+        /// Chunks the chain has now.
+        current: u64,
+    },
+    /// The chunk at a saved checkpoint's head position doesn't hash to the
+    /// recorded head: the chain was rewritten after the checkpoint
+    /// (ADR-0018).
+    DivergesFromCheckpoint {
+        /// Sequence number of the chunk at the checkpoint's head position.
+        sequence: u64,
+    },
 }
 
 impl std::fmt::Display for ArchiveMismatch {
@@ -216,6 +233,16 @@ impl std::fmt::Display for ArchiveMismatch {
                 f,
                 "chunk at sequence {sequence} reuses the key and nonce of \
                  {other_service} sequence {other_sequence}"
+            ),
+            Self::BehindCheckpoint { recorded, current } => write!(
+                f,
+                "chain has {current} chunk(s), but the checkpoint recorded {recorded}: \
+                 newer chunks were removed"
+            ),
+            Self::DivergesFromCheckpoint { sequence } => write!(
+                f,
+                "chunk at sequence {sequence} doesn't match the checkpoint's head hash: \
+                 the chain was rewritten after the checkpoint"
             ),
         }
     }
@@ -348,6 +375,61 @@ pub fn find_nonce_reuse(
     None
 }
 
+/// Check a service's chain against the head a saved checkpoint recorded for
+/// it (ADR-0018). `chunks` must already have passed [`verify_chain`] and the
+/// manifest head check, so it starts at genesis with no gaps and the
+/// checkpoint's head is at position `recorded.chunks - 1`.
+///
+/// Fails if the chain is shorter than recorded, or if the chunk at the
+/// recorded head position hashes to something else. A chain that has grown
+/// since the checkpoint passes.
+pub fn check_against_checkpoint(
+    chunks: &[Chunk],
+    recorded: &CheckpointHead,
+) -> Result<(), ArchiveMismatch> {
+    let current = chunks.len() as u64;
+    if recorded.chunks == 0 {
+        return Ok(());
+    }
+    if current < recorded.chunks {
+        return Err(ArchiveMismatch::BehindCheckpoint {
+            recorded: recorded.chunks,
+            current,
+        });
+    }
+    let head = &chunks[(recorded.chunks - 1) as usize];
+    if compute_chunk_hash(head) != recorded.head_hash {
+        return Err(ArchiveMismatch::DivergesFromCheckpoint {
+            sequence: head.header.sequence,
+        });
+    }
+    Ok(())
+}
+
+/// Build a [`Checkpoint`] from a verification run's results, recording each
+/// service's chunk count and head hash (ADR-0018). Services with no chunks
+/// are left out.
+///
+/// Returns `None` if any service failed: a checkpoint must never record an
+/// archive that didn't verify, or a later run would accept the tampering.
+pub fn checkpoint_from_results(
+    bucket: impl Into<String>,
+    created_at: DateTime<Utc>,
+    results: &[(String, Result<VerifiedChain, VerifyFailure>)],
+) -> Option<Checkpoint> {
+    let mut checkpoint = Checkpoint::new(bucket, created_at);
+    for (service, result) in results {
+        let verified = result.as_ref().ok()?;
+        if let Some(head_hash) = verified.head_hash {
+            checkpoint.services.insert(
+                service.clone(),
+                CheckpointHead::new(verified.chunks as u64, head_hash),
+            );
+        }
+    }
+    Some(checkpoint)
+}
+
 /// Verify that `chunks` form an intact chain for a single service.
 ///
 /// The slice must be one service's chunks in chain order, starting at the
@@ -411,7 +493,6 @@ pub fn verify_chain(chunks: &[Chunk]) -> Result<(), ChainBreak> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{DateTime, Utc};
     use obsidianlog_core::chunk::{Chunk, ChunkHeader};
 
     fn chunk(service: &str, ciphertext: &[u8]) -> Chunk {
@@ -543,6 +624,128 @@ mod tests {
         assert_eq!(
             find_nonce_reuse(&master_key),
             Some((("web".to_string(), 3), ("api".to_string(), 0)))
+        );
+    }
+
+    fn head_of(chunks: &[Chunk]) -> CheckpointHead {
+        CheckpointHead::new(
+            chunks.len() as u64,
+            compute_chunk_hash(chunks.last().unwrap()),
+        )
+    }
+
+    #[test]
+    fn checkpoint_passes_for_the_same_chain_and_a_longer_one() {
+        let chunks = built_chain(5);
+        let recorded = head_of(&chunks[..3]);
+        assert_eq!(check_against_checkpoint(&chunks[..3], &recorded), Ok(()));
+        assert_eq!(check_against_checkpoint(&chunks, &recorded), Ok(()));
+    }
+
+    #[test]
+    fn checkpoint_catches_a_chain_with_its_newest_chunks_removed() {
+        let chunks = built_chain(5);
+        let recorded = head_of(&chunks);
+        assert_eq!(
+            check_against_checkpoint(&chunks[..3], &recorded),
+            Err(ArchiveMismatch::BehindCheckpoint {
+                recorded: 5,
+                current: 3
+            })
+        );
+        assert_eq!(
+            check_against_checkpoint(&[], &recorded),
+            Err(ArchiveMismatch::BehindCheckpoint {
+                recorded: 5,
+                current: 0
+            })
+        );
+    }
+
+    #[test]
+    fn checkpoint_catches_a_chain_rewritten_after_it_was_taken() {
+        let original = built_chain(4);
+        let recorded = head_of(&original);
+
+        // Drop the newest two chunks and append different ones in their
+        // place: same length, internally valid, but not the recorded history.
+        let mut builder = ChainBuilder::new();
+        let mut rewritten: Vec<Chunk> = (0..4u8)
+            .map(|i| chunk("api", &[if i < 2 { i } else { 0xee - i }; 16]))
+            .collect();
+        for c in rewritten.iter_mut() {
+            builder.append(c);
+        }
+        assert_eq!(verify_chain(&rewritten), Ok(()));
+        assert_eq!(
+            check_against_checkpoint(&rewritten, &recorded),
+            Err(ArchiveMismatch::DivergesFromCheckpoint { sequence: 3 })
+        );
+    }
+
+    #[test]
+    fn checkpoint_from_results_records_heads_and_skips_empty_services() {
+        let created_at = DateTime::<Utc>::from_timestamp(0, 0).unwrap();
+        let results = vec![
+            (
+                "api".to_string(),
+                Ok(VerifiedChain {
+                    chunks: 3,
+                    head_hash: Some([7; 32]),
+                }),
+            ),
+            (
+                "idle".to_string(),
+                Ok(VerifiedChain {
+                    chunks: 0,
+                    head_hash: None,
+                }),
+            ),
+        ];
+        let checkpoint = checkpoint_from_results("obsidianlog", created_at, &results).unwrap();
+        assert_eq!(checkpoint.bucket, "obsidianlog");
+        assert_eq!(checkpoint.created_at, created_at);
+        assert_eq!(checkpoint.services.len(), 1);
+        assert_eq!(checkpoint.services["api"], CheckpointHead::new(3, [7; 32]));
+    }
+
+    #[test]
+    fn checkpoint_from_results_refuses_a_failed_run() {
+        let created_at = DateTime::<Utc>::from_timestamp(0, 0).unwrap();
+        let results = vec![
+            (
+                "api".to_string(),
+                Ok(VerifiedChain {
+                    chunks: 3,
+                    head_hash: Some([7; 32]),
+                }),
+            ),
+            (
+                "web".to_string(),
+                Err(VerifyFailure::Mismatch(ArchiveMismatch::BehindCheckpoint {
+                    recorded: 4,
+                    current: 2,
+                })),
+            ),
+        ];
+        assert!(checkpoint_from_results("obsidianlog", created_at, &results).is_none());
+    }
+
+    #[test]
+    fn checkpoint_messages_say_what_happened() {
+        let behind = ArchiveMismatch::BehindCheckpoint {
+            recorded: 5,
+            current: 3,
+        };
+        assert_eq!(
+            behind.to_string(),
+            "chain has 3 chunk(s), but the checkpoint recorded 5: newer chunks were removed"
+        );
+        let diverged = ArchiveMismatch::DivergesFromCheckpoint { sequence: 3 };
+        assert_eq!(
+            diverged.to_string(),
+            "chunk at sequence 3 doesn't match the checkpoint's head hash: \
+             the chain was rewritten after the checkpoint"
         );
     }
 }
