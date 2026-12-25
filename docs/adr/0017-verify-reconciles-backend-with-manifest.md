@@ -63,7 +63,8 @@ per-service reconciliation, but not the lost-service check. `LocalBackend`,
 - A rolled-back manifest is now caught whenever the newer chunks are still in
   storage. Someone who deletes those chunks **and** rewrites the manifest to
   match is still not caught by `verify` alone; publishing chain heads outside
-  the archive is the follow-up for that case.
+  the archive is the follow-up for that case, decided in
+  [ADR-0018](0018-verify-checkpoints.md).
 - `verify` does more I/O: one extra listing per service, plus one to list
   services. On `LocalBackend` this is a directory scan. On `SiaBackend` each
   listing reads every object event, so `verify` costs roughly one full listing
