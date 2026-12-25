@@ -9,13 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `verify --save-checkpoint FILE` records each service's chunk count and head
+  hash, and `verify --checkpoint FILE` fails a service whose chain got
+  shorter, or was rewritten, since then. This catches a service's newest
+  chunks deleted together with a manifest edited to match, which plain
+  `verify` can't see. The checkpoint is only saved when every service passes,
+  and should be kept outside the archive, for example as a CI artifact. JSON
+  output reports the new failures as `behind_checkpoint` and
+  `diverges_from_checkpoint` (ADR-0018). Follow-up to the Month 3 grant
+  review.
 - `obsidianlog-core`: new `Checkpoint` and `CheckpointHead` types, saved
   chain heads that `verify` can check a later run against (ADR-0018).
   `obsidianlog-store`: `ArchiveEngine::verify_all_against` and
   `verify_service_against`, `chain::check_against_checkpoint` and
   `chain::checkpoint_from_results`, plus two new `ArchiveMismatch` variants,
   `BehindCheckpoint` and `DivergesFromCheckpoint`. Existing methods are
-  unchanged. The CLI flags follow separately.
+  unchanged.
 
 ## [0.2.2] - 2026-12-14
 

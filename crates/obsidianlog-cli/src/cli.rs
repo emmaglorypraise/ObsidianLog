@@ -100,6 +100,18 @@ pub struct VerifyArgs {
     /// Output format for the verification results.
     #[arg(long, value_enum, default_value_t = VerifyFormat::Human)]
     pub format: VerifyFormat,
+
+    /// Also check each service against the chain heads saved in this
+    /// checkpoint file, catching newest chunks deleted together with a
+    /// matching manifest edit (ADR-0018). Keep the file outside the archive.
+    #[arg(long, value_name = "FILE")]
+    pub checkpoint: Option<PathBuf>,
+
+    /// After every service passes, save each service's chain head to this
+    /// file, for a later `--checkpoint` run. Not written if anything fails.
+    /// May be the same path as `--checkpoint`.
+    #[arg(long, value_name = "FILE", conflicts_with = "service")]
+    pub save_checkpoint: Option<PathBuf>,
 }
 
 /// Rendering format for verify results.
