@@ -42,6 +42,11 @@ Across the whole archive, `verify` also:
 - **Checks that no two chunks were encrypted with the same key and nonce.**
   If two chunks share both, both services are reported.
 
+With [`--checkpoint`](#checkpoints), `verify` also checks every service
+against the chain heads an earlier run saved. A service fails if it now has
+fewer chunks than recorded (including a service that has disappeared
+entirely), or if the chunk at the recorded head no longer matches its hash.
+
 So it checks both content and order, not just content.
 
 ## What it doesn't check
@@ -50,14 +55,17 @@ So it checks both content and order, not just content.
   can't tell whether a chunk decrypts. That check happens in
   [`query`](/cli/query): AES-256-GCM authenticates every chunk, and a chunk
   altered without the key fails to decrypt.
-- **Newest chunks deleted together with a matching manifest.** A rolled-back
-  manifest is caught while the newer chunks are still in storage (check 5).
-  But someone who can write to both could delete a service's newest chunks
-  **and** edit the manifest to match, and `verify` would still pass. They
-  couldn't add or alter logs without your key, but they could drop the most
-  recent ones. To catch that, keep `verify`'s output from regular runs
-  somewhere else, such as CI logs. A service's chunk count should only ever
-  go up.
+- **Newest chunks deleted together with a matching manifest, without a
+  checkpoint.** A rolled-back manifest is caught while the newer chunks are
+  still in storage (check 5). But someone who can write to both could delete
+  a service's newest chunks **and** edit the manifest to match. They couldn't
+  add or alter logs without your key, but they could drop the most recent
+  ones. Plain `verify` can't see this, because nothing left in the archive
+  remembers those chunks. [Checkpoints](#checkpoints) catch it for every
+  chunk up to the last saved checkpoint.
+- **Chunks written after your last checkpoint.** Those can still be dropped
+  without detection until the next checkpoint records them. Saving one on a
+  schedule keeps that window small.
 
 ## Flags
 
@@ -65,6 +73,8 @@ So it checks both content and order, not just content.
 | --- | --- |
 | `--service <NAME>` | Restrict verification to a single service's chain. Omit to verify every service. |
 | `--format <FORMAT>` | `human` (default) prints one OK/FAIL line per service. `json` prints one JSON object for CI scripts; see [JSON output](#json-output). |
+| `--checkpoint <FILE>` | Also check each service against the chain heads saved in this file. A missing file, or one from a different bucket, is an error. See [Checkpoints](#checkpoints). |
+| `--save-checkpoint <FILE>` | After every service passes, save each service's chunk count and head hash to this file. Not written if anything fails. Can be the same path as `--checkpoint`. Can't be combined with `--service`. |
 
 Plus the global [`--config <FILE>`](/cli/overview#global-flags).
 
@@ -90,7 +100,46 @@ obsidianlog verify --service api
 For a chain that fails, `verify` prints which service and what was found (a
 missing, modified or reordered chunk, a head mismatch, a chunk missing from
 the manifest, a forked sequence, an unknown service, or a reused key and
-nonce), rather than just a pass/fail.
+nonce, or a chain behind or diverging from its checkpoint), rather than just
+a pass/fail.
+
+## Checkpoints
+
+A checkpoint records each service's chunk count and the hash of its newest
+chunk. A later `verify --checkpoint` fails if a chain got shorter, or was
+rewritten, since then.
+
+```sh
+# Once: record the current heads.
+obsidianlog verify --save-checkpoint heads.json
+
+# On a schedule: check against the last heads, then record the new ones.
+obsidianlog verify --checkpoint heads.json --save-checkpoint heads.json
+```
+
+The checkpoint is only saved when every service passes, so it never records
+an archive that failed. It's written to a temporary file first, then renamed,
+so a crash never leaves a half-written file.
+
+**Keep it somewhere the archive host can't write.** A checkpoint stored next
+to the archive proves nothing: whoever can delete chunks could edit it too.
+Good places are a CI artifact, a separate Git repository, or another machine.
+The file holds only chunk counts and hashes, no log content and no keys.
+
+```json
+{
+  "version": 1,
+  "bucket": "obsidianlog",
+  "created_at": "2026-12-26T09:00:00Z",
+  "services": {
+    "api": { "chunks": 42, "head_hash": "3f9a…" }
+  }
+}
+```
+
+Services added since the checkpoint pass as usual and are recorded by the
+next `--save-checkpoint`. The decision and its trade-offs are in
+[ADR-0018](https://github.com/emmaglorypraise/ObsidianLog/blob/main/docs/adr/0018-verify-checkpoints.md).
 
 ## JSON output
 
@@ -117,9 +166,7 @@ nonce), rather than just a pass/fail.
 ```
 
 - `chunks` and `head_hash` (hex, or `null` for a service with no chunks) are
-  present when `ok` is `true`. Record them on each run: a service's chunk
-  count should only go up, which catches the deletion described under
-  [What it doesn't check](#what-it-doesnt-check).
+  present when `ok` is `true`.
 - `error.kind` is one of the following, with these extra fields:
 
   | `kind` | Fields |
@@ -129,10 +176,14 @@ nonce), rather than just a pass/fail.
   | `duplicate_sequence` | `sequence`, `count` |
   | `unknown_service` | `count` |
   | `nonce_reuse` | `sequence`, `other_service`, `other_sequence` |
+  | `behind_checkpoint` | `recorded_chunks`, `current_chunks` |
+  | `diverges_from_checkpoint` | `sequence` (the chunk at the recorded head) |
   | `error` | none: verification couldn't run, for example the backend failed |
 
   Every error also has a human-readable `message`.
 - An empty archive prints `{"ok": true, "services": []}`.
+- Notes about checkpoints (checked, saved, not saved) go to stderr, so stdout
+  stays a single JSON object.
 
 For example, to fail a CI job and list the broken services:
 

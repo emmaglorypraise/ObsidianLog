@@ -8,9 +8,12 @@ use std::process::{Command, Output};
 
 use chrono::{DateTime, Utc};
 use obsidianlog_cli::config::{Config, LocalConfig};
+use obsidianlog_core::StorageBackend;
+use obsidianlog_core::checkpoint::Checkpoint;
 use obsidianlog_core::record::{LogBatch, LogRecord};
 use obsidianlog_store::ArchiveEngine;
 use obsidianlog_store::backend::LocalBackend;
+use obsidianlog_store::chain::compute_chunk_hash;
 use obsidianlog_store::encrypt::EncryptionKey;
 
 fn record(service: &str, epoch_secs: i64, msg: &str) -> LogRecord {
@@ -196,4 +199,153 @@ async fn verify_json_reports_an_intact_chain_and_then_the_break() {
     assert_eq!(error["kind"], "modified", "{report}");
     assert_eq!(error["position"], 1);
     assert_eq!(error["sequence"], 1);
+}
+
+fn run_verify_with(config_path: &Path, extra: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_obsidianlog"))
+        .arg("verify")
+        .arg("--config")
+        .arg(config_path)
+        .args(extra)
+        .output()
+        .expect("failed to run `obsidianlog verify`")
+}
+
+/// Delete api's newest chunk (sequence 2) and its index from disk, then edit
+/// the manifest to match, so the remaining chain is internally consistent.
+async fn drop_newest_chunk_and_cover_it_up(data_dir: &Path) {
+    let root = data_dir.join("obsidianlog");
+    std::fs::remove_file(root.join("chunks/api/1970-01-01-02-2.bin")).unwrap();
+    std::fs::remove_file(root.join("index/api/1970-01-01-02-2.idx")).unwrap();
+
+    let backend = LocalBackend::new(data_dir, "obsidianlog");
+    let mut manifest = backend.read_manifest().await.unwrap();
+    let chain = manifest.services.get_mut("api").unwrap();
+    chain.chunks.pop();
+    let last = chain.chunks.last().unwrap().clone();
+    let head = backend
+        .get_chunk("api", &last.window, last.sequence)
+        .await
+        .unwrap();
+    chain.head_hash = compute_chunk_hash(&head);
+    chain.next_sequence = 2;
+    backend.write_manifest(&manifest).await.unwrap();
+}
+
+#[tokio::test]
+async fn verify_checkpoint_catches_newest_chunks_deleted_with_a_matching_manifest() {
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("data");
+    seed(&data_dir).await;
+    let config_path = dir.path().join("config.toml");
+    write_config(&config_path, &data_dir);
+    let checkpoint = dir.path().join("heads.json");
+    let checkpoint_arg = checkpoint.to_str().unwrap();
+
+    // Save a checkpoint of the intact archive.
+    let output = run_verify_with(&config_path, &["--save-checkpoint", checkpoint_arg]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{stdout}");
+    assert!(
+        stdout.contains("saved checkpoint of 1 service(s)"),
+        "{stdout}"
+    );
+    let saved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&checkpoint).unwrap()).unwrap();
+    assert_eq!(saved["version"], 1);
+    assert_eq!(saved["bucket"], "obsidianlog");
+    assert_eq!(saved["services"]["api"]["chunks"], 3);
+
+    // A rolling check against the same file passes and rewrites it.
+    let output = run_verify_with(
+        &config_path,
+        &[
+            "--checkpoint",
+            checkpoint_arg,
+            "--save-checkpoint",
+            checkpoint_arg,
+        ],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{stdout}");
+    assert!(stdout.contains("checked against checkpoint"), "{stdout}");
+
+    drop_newest_chunk_and_cover_it_up(&data_dir).await;
+
+    // Plain verify can't see it.
+    assert!(run_verify(&config_path).status.success());
+
+    // Against the checkpoint it fails, and the checkpoint isn't overwritten.
+    let before = std::fs::read_to_string(&checkpoint).unwrap();
+    let output = run_verify_with(
+        &config_path,
+        &[
+            "--checkpoint",
+            checkpoint_arg,
+            "--save-checkpoint",
+            checkpoint_arg,
+        ],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!output.status.success(), "{stdout}");
+    assert!(
+        stdout.contains("FAIL api")
+            && stdout.contains("chain has 2 chunk(s), but the checkpoint recorded 3"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("checkpoint not saved"), "{stdout}");
+    assert_eq!(std::fs::read_to_string(&checkpoint).unwrap(), before);
+
+    // JSON mode: stdout stays one JSON object with a structured failure.
+    let (output, report) = run_verify_json(&config_path, &["--checkpoint", checkpoint_arg]);
+    assert!(!output.status.success());
+    let error = &report["services"][0]["error"];
+    assert_eq!(error["kind"], "behind_checkpoint", "{report}");
+    assert_eq!(error["recorded_chunks"], 3);
+    assert_eq!(error["current_chunks"], 2);
+}
+
+#[tokio::test]
+async fn verify_checkpoint_refuses_bad_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("data");
+    seed(&data_dir).await;
+    let config_path = dir.path().join("config.toml");
+    write_config(&config_path, &data_dir);
+
+    // A missing checkpoint is an error, not a pass.
+    let missing = dir.path().join("missing.json");
+    let output = run_verify_with(&config_path, &["--checkpoint", missing.to_str().unwrap()]);
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("reading checkpoint"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // A checkpoint for another bucket is refused.
+    let other = dir.path().join("other.json");
+    let checkpoint = Checkpoint::new("someone-else", chrono::Utc::now());
+    std::fs::write(&other, checkpoint.to_json().unwrap()).unwrap();
+    let output = run_verify_with(&config_path, &["--checkpoint", other.to_str().unwrap()]);
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("is for bucket 'someone-else'"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // Saving a checkpoint for one service would drop the others' heads.
+    let heads = dir.path().join("heads.json");
+    let output = run_verify_with(
+        &config_path,
+        &[
+            "--service",
+            "api",
+            "--save-checkpoint",
+            heads.to_str().unwrap(),
+        ],
+    );
+    assert!(!output.status.success());
+    assert!(!heads.exists());
 }
