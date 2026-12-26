@@ -65,6 +65,7 @@ archives written by older ones. Here's how it has gone so far:
 | 0.1.x → 0.2.0 | No. The chunks didn't change, but key storage did, and moving to 0.2 means generating a new encryption key with `obsidianlog init --force`. To keep reading 0.1.x archives, stay on v0.1.1. |
 | 0.2.0 → 0.2.1 | Yes, no changes needed. |
 | 0.2.1 → 0.2.2 | Yes, no migration. But new chunks use per-chunk keys that v0.2.1 and earlier can't decrypt, so don't downgrade after upgrading. |
+| 0.2.2 → 0.2.3 | Yes, no changes needed. The new `verify --checkpoint` flags are optional. |
 
 To check an archive after any upgrade, run
 [`obsidianlog verify`](/cli/verify) and then a
